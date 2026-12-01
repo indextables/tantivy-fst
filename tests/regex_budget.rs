@@ -7,7 +7,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use tantivy_fst::regex::{BudgetStage, Error};
 use tantivy_fst::{Automaton, Regex};
@@ -92,7 +92,7 @@ const CORPUS: &[&str] = &[
 /// and the compiled regex holds no more than `memory_bytes` reports.
 #[test]
 fn the_budget_covers_every_byte_the_compile_holds() {
-    let _s = SERIAL.lock().unwrap();
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     for re in CORPUS {
         let (result, peak, after) = measured(re, BIG);
         let regex = result.unwrap_or_else(|e| panic!("{re}: {e}"));
@@ -106,7 +106,7 @@ fn the_budget_covers_every_byte_the_compile_holds() {
 /// Matching is unchanged: a budgeted regex accepts exactly what `Regex::new` accepts.
 #[test]
 fn a_budgeted_regex_matches_as_the_unbudgeted_one() {
-    let _s = SERIAL.lock().unwrap();
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     for re in CORPUS {
         let a = Regex::new(re).unwrap();
         let b = Regex::with_budget(re, BIG).unwrap();
@@ -128,7 +128,7 @@ fn a_budgeted_regex_matches_as_the_unbudgeted_one() {
 /// its instructions are compiled, and a pattern with many DFA states (2^9 states of 4 KiB) while the DFA is built.
 #[test]
 fn a_budget_runs_out_at_each_stage() {
-    let _s = SERIAL.lock().unwrap();
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let classes = r"\pL".repeat(200);
     let parse = Regex::with_budget(&classes, 64 << 10).unwrap_err();
     assert!(matches!(parse, Error::BudgetExceeded { stage: BudgetStage::Parse, .. }), "{parse}");
@@ -144,7 +144,7 @@ fn a_budget_runs_out_at_each_stage() {
 /// on its way to the refusal.
 #[test]
 fn a_refused_compile_stays_within_its_budget_and_frees_everything() {
-    let _s = SERIAL.lock().unwrap();
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     for (re, budget) in [(r"\pL".repeat(200), 64usize << 10), ("[a-z]{20000}".to_string(), 256 << 10), ("[ab]*a[ab]{8}".to_string(), 1 << 20)] {
         let (result, peak, after) = measured(&re, budget);
         assert!(result.is_err(), "{re}");
@@ -157,8 +157,68 @@ fn a_refused_compile_stays_within_its_budget_and_frees_everything() {
 /// The budget's error names the budget, and `Regex::new` keeps its own limits.
 #[test]
 fn the_unbudgeted_constructor_is_unchanged() {
-    let _s = SERIAL.lock().unwrap();
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let e = Regex::with_budget(r"\w+", 1 << 10).unwrap_err();
     assert!(e.to_string().contains("1024"), "{e}");
     assert!(Regex::new(r"\w+").is_ok());
+}
+
+/// Patterns whose parse cost is mostly the parser's fixed cost: the empty pattern, empty groups
+/// and alternations, single literals, repetitions and flags.
+const TRIVIAL: &[&str] = &[
+    "", "a", "ab", "|", "||", "a|", "a|b", "()", "(|)", "(?:)", "(?:a|)", "((()))", "a*", "a?",
+    "x{2}", "a{0,1}", "(?i)", "(?i)a", "(?s)", ".", r"\d", "[a]", "a(b)c",
+];
+
+/// Even the empty pattern is charged what its parse allocates before the parser runs, so a
+/// budget below the parser's fixed cost is refused at the parse stage.
+#[test]
+fn the_empty_pattern_is_charged_for_its_parse() {
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let e = Regex::with_budget("", 1).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::BudgetExceeded {
+                budget: 1,
+                stage: BudgetStage::Parse
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+/// The smallest budget that gets a pattern past the parse stage is what admission charges for
+/// it; under exactly that budget the parse never holds more than was charged.
+#[test]
+fn parsing_holds_no_more_than_admission_charged() {
+    let _s = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    for re in TRIVIAL {
+        let refused_at_parse = |budget: usize| {
+            matches!(
+                Regex::with_budget(re, budget),
+                Err(Error::BudgetExceeded {
+                    stage: BudgetStage::Parse,
+                    ..
+                })
+            )
+        };
+        // The least budget not refused at the parse stage.
+        let (mut low, mut high) = (0usize, BIG);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if refused_at_parse(mid) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let admitted = low;
+        let (result, peak, _) = measured(re, admitted);
+        drop(result);
+        assert!(
+            peak <= admitted,
+            "{re:?}: parsing held {peak} bytes, admission charged {admitted}"
+        );
+    }
 }

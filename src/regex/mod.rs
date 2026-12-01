@@ -68,6 +68,12 @@ const PARSE_BYTES_PER_PATTERN_BYTE: usize = 1 << 10;
 /// it is parsed, with a margin of two over the most measured for regex-syntax 0.8 (`(?i)\pL`,
 /// about 73 KiB).
 const PARSE_BYTES_PER_CLASS: usize = 160 << 10;
+/// The heap bytes any parse can cost beyond its per-byte and per-class bounds (the parser's
+/// boxed spans and stacks, the root of the syntax tree), charged for every pattern, the empty one
+/// included, with a margin of two over the most measured for regex-syntax 0.8.12: the empty
+/// pattern allocates 320 bytes, and the patterns of up to four bytes over `a|()*?+{}[]^$.\-:,0`
+/// at most 1,176 bytes over the per-byte bound (a lone `|`, which allocates 2,200).
+const PARSE_BYTES_PER_PARSE: usize = 5 << 9;
 /// The instruction limit `Regex::new` applies.
 const DEFAULT_SIZE_LIMIT: usize = 10 * (1 << 20);
 
@@ -101,12 +107,14 @@ impl Budget {
     }
 }
 
-/// An upper bound of what parsing `re` allocates, derived from the pattern before parsing.
+/// An upper bound of what parsing `re` allocates, derived from the pattern before parsing; never
+/// less than the parser's fixed cost, so no pattern is admitted to the parser for free.
 fn parse_bound(re: &str) -> usize {
     let classes = re.bytes().filter(|b| matches!(b, b'\\' | b'[' | b'.')).count();
     re.len()
         .saturating_mul(PARSE_BYTES_PER_PATTERN_BYTE)
         .saturating_add(classes.saturating_mul(PARSE_BYTES_PER_CLASS))
+        .saturating_add(PARSE_BYTES_PER_PARSE)
 }
 
 #[derive(Eq, PartialEq)]
