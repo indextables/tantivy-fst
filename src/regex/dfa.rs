@@ -29,6 +29,10 @@ pub struct DfaBuilder<'a> {
     /// work stack and the seen set; released when the build ends.
     transient: usize,
     cache_table: usize,
+    /// The epsilon closure's work stack, kept for reuse across closures; its capacity is charged
+    /// as `stack_charged` before it grows and released when the build ends.
+    stack: Vec<usize>,
+    stack_charged: usize,
 }
 
 pub struct Dfa {
@@ -58,13 +62,16 @@ impl<'a> DfaBuilder<'a> {
             budget,
             transient: 0,
             cache_table,
+            stack: Vec::new(),
+            stack_charged: 0,
         })
     }
 
     pub fn build(mut self) -> Result<Dfa, Error> {
         let built = self.build_states();
-        // The cache, the scratch sets, the stack and the seen set are freed with the builder.
-        self.budget.release(self.transient + self.cache_table);
+        // The cache, the scratch sets, the stacks and the seen set are freed with the builder.
+        self.budget
+            .release(self.transient + self.cache_table + self.stack_charged);
         built?;
         let dfa = std::mem::replace(&mut self.dfa, Dfa { insts: Vec::new(), states: Vec::new() });
         Ok(dfa)
@@ -82,7 +89,7 @@ impl<'a> DfaBuilder<'a> {
         let mut cur = SparseSet::new(n);
         let mut next = SparseSet::new(n);
 
-        self.dfa.add(&mut cur, 0);
+        self.add(&mut cur, 0)?;
         let first = match self.cached_state(&cur)? {
             Some(first) => first,
             None => return Ok(()),
@@ -122,10 +129,82 @@ impl<'a> DfaBuilder<'a> {
         for &ip in &self.dfa.states[state].insts {
             cur.add(ip);
         }
-        self.dfa.run(cur, next, byte);
+        self.run(cur, next, byte)?;
         let next_state = self.cached_state(next)?;
         self.dfa.states[state].next[byte as usize] = next_state;
         Ok(next_state)
+    }
+
+    /// Adds `ip` and every instruction reachable from it through jumps and splits to `set`, in
+    /// the order a depth-first walk reaches them (a split's first branch's closure before its
+    /// second's). The walk runs on a heap stack charged to the budget, never on the thread's
+    /// stack, since a chain of jumps and splits is as deep as the program. The stack holds at
+    /// most one entry per instruction plus one: each instruction is added once, and adding one
+    /// replaces its entry with at most two.
+    fn add(&mut self, set: &mut SparseSet, ip: usize) -> Result<(), Error> {
+        use super::Inst::*;
+
+        self.push(ip)?;
+        while let Some(ip) = self.stack.pop() {
+            if set.contains(ip) {
+                continue;
+            }
+            set.add(ip);
+            match self.dfa.insts[ip] {
+                Match | Range(_, _) => {}
+                Jump(target) => self.push(target)?,
+                Split(first, second) => {
+                    // Popped in reverse: the first branch is walked first.
+                    self.push(second)?;
+                    self.push(first)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes `ip` on the closure's work stack, charging its growth before it happens.
+    fn push(&mut self, ip: usize) -> Result<(), Error> {
+        if self.stack.len() == self.stack.capacity() {
+            if let Err(e) = self.reserve_stack() {
+                self.stack.clear();
+                return Err(e);
+            }
+        }
+        self.stack.push(ip);
+        Ok(())
+    }
+
+    /// Grows the closure's work stack, charging the growth before it happens and releasing the
+    /// old block after.
+    fn reserve_stack(&mut self) -> Result<(), Error> {
+        let old = self.stack.capacity();
+        let new = (old * 2).max(16);
+        self.budget.charge(new * size_of::<usize>())?;
+        self.stack.reserve_exact(new - self.stack.len());
+        self.budget.release(old * size_of::<usize>());
+        self.stack_charged = new * size_of::<usize>();
+        let extra = self.stack.capacity() - new;
+        if extra > 0 {
+            self.budget.charge(extra * size_of::<usize>())?;
+            self.stack_charged += extra * size_of::<usize>();
+        }
+        Ok(())
+    }
+
+    /// Sets `to` to the closure of the instructions `from` reaches on `byte`.
+    fn run(&mut self, from: &SparseSet, to: &mut SparseSet, byte: u8) -> Result<(), Error> {
+        use super::Inst::*;
+        to.clear();
+        for i in 0..from.len() {
+            let ip = from.get(i);
+            if let Range(s, e) = self.dfa.insts[ip] {
+                if s <= byte && byte <= e {
+                    self.add(to, ip + 1)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Grows the states vector, charging the growth before it happens.
@@ -227,42 +306,6 @@ impl Dfa {
     pub fn accept(&self, si: usize, byte: u8) -> Option<usize> {
         self.states[si].next[byte as usize]
     }
-
-    fn add(&self, set: &mut SparseSet, ip: usize) {
-        use super::Inst::*;
-
-        if set.contains(ip) {
-            return;
-        }
-        set.add(ip);
-        match self.insts[ip] {
-            Match | Range(_, _) => {}
-            Jump(ip) => self.add(set, ip),
-            Split(ip1, ip2) => {
-                self.add(set, ip1);
-                self.add(set, ip2);
-            }
-        }
-    }
-
-    fn run(&self, from: &SparseSet, to: &mut SparseSet, byte: u8) -> bool {
-        use super::Inst::*;
-        to.clear();
-        let mut is_match = false;
-        for i in 0..from.len() {
-            let ip = from.get(i);
-            match self.insts[ip] {
-                Jump(_) | Split(_, _) => {}
-                Match => is_match = true,
-                Range(s, e) => {
-                    if s <= byte && byte <= e {
-                        self.add(to, ip + 1);
-                    }
-                }
-            }
-        }
-        is_match
-    }
 }
 
 impl fmt::Debug for Dfa {
@@ -284,5 +327,113 @@ impl fmt::Debug for Dfa {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Budget, BudgetStage, Error, Inst};
+    use super::{DfaBuilder, SparseSet};
+
+    /// The recursive walk the closure replaces, as the reference for its order.
+    fn recursive_add(insts: &[Inst], set: &mut SparseSet, ip: usize) {
+        if set.contains(ip) {
+            return;
+        }
+        set.add(ip);
+        match insts[ip] {
+            Inst::Match | Inst::Range(_, _) => {}
+            Inst::Jump(target) => recursive_add(insts, set, target),
+            Inst::Split(first, second) => {
+                recursive_add(insts, set, first);
+                recursive_add(insts, set, second);
+            }
+        }
+    }
+
+    /// A program of `n` instructions whose jumps and splits point anywhere, from a small
+    /// deterministic generator.
+    fn program(n: usize, seed: u64) -> Vec<Inst> {
+        let mut state = seed;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % bound
+        };
+        (0..n)
+            .map(|_| match next(4) {
+                0 => Inst::Match,
+                1 => Inst::Range(b'a', b'a'),
+                2 => Inst::Jump(next(n)),
+                _ => Inst::Split(next(n), next(n)),
+            })
+            .collect()
+    }
+
+    fn order(set: &SparseSet) -> Vec<usize> {
+        (0..set.len()).map(|i| set.get(i)).collect()
+    }
+
+    /// The closure adds instructions in the order the recursive walk did: a split's first
+    /// branch's closure before its second's.
+    #[test]
+    fn the_closure_keeps_the_recursive_order() {
+        for seed in 0..200 {
+            let n = 1 + (seed as usize % 40);
+            let insts = program(n, seed);
+            let mut expected = SparseSet::new(n);
+            let mut budget = Budget::new(usize::MAX);
+            let mut builder = DfaBuilder::new(program(n, seed), &mut budget).unwrap();
+            for start in 0..n {
+                expected.clear();
+                recursive_add(&insts, &mut expected, start);
+                let mut actual = SparseSet::new(n);
+                builder.add(&mut actual, start).unwrap();
+                assert_eq!(
+                    order(&actual),
+                    order(&expected),
+                    "seed {seed}, start {start}"
+                );
+            }
+        }
+    }
+
+    /// The closure's work stack is charged before it grows: a budget with room for less than a
+    /// deep chain's stack refuses the walk at the DFA stage.
+    #[test]
+    fn the_closure_stack_is_charged_to_the_budget() {
+        // ip i < k splits into i + 1 and the range k + 1 + i, so the walk holds k ranges pending.
+        let k = 10_000;
+        let mut insts: Vec<Inst> = (0..k).map(|i| Inst::Split(i + 1, k + 1 + i)).collect();
+        insts.push(Inst::Match);
+        insts.extend((0..k).map(|_| Inst::Range(b'a', b'a')));
+        insts.push(Inst::Match);
+        let n = insts.len();
+
+        let mut budget = Budget::new(usize::MAX);
+        budget.stage = BudgetStage::Dfa;
+        let mut builder = DfaBuilder::new(insts, &mut budget).unwrap();
+        // Room for a stack of a thousand entries, not ten thousand.
+        builder.budget.limit = builder.budget.used + 1_000 * std::mem::size_of::<usize>();
+        let mut set = SparseSet::new(n);
+        let refused = builder.add(&mut set, 0).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::BudgetExceeded {
+                    stage: BudgetStage::Dfa,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert!(builder.budget.used <= builder.budget.limit);
+
+        builder.budget.limit = usize::MAX;
+        let mut set = SparseSet::new(n);
+        builder.add(&mut set, 0).unwrap();
+        assert_eq!(set.len(), n - 1);
+        assert!(builder.stack_charged >= k * std::mem::size_of::<usize>());
     }
 }

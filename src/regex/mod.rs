@@ -143,8 +143,8 @@ impl Regex {
     /// Compiles `re` as [`Regex::new`] does, within a budget of `budget_bytes`: every byte the
     /// compile allocates is charged before it is allocated (the pattern text, the parser's
     /// representation as a bound derived from the pattern, the instructions, the DFA's states
-    /// with their transition tables and instruction lists, its construction cache and scratch
-    /// sets) and released when freed. A compile the budget cannot cover fails with
+    /// with their transition tables and instruction lists, its construction cache, scratch sets
+    /// and the work stack of its epsilon closures) and released when freed. A compile the budget cannot cover fails with
     /// [`Error::BudgetExceeded`] naming the stage, having held no more than the budget.
     pub fn with_budget(re: &str, budget_bytes: usize) -> Result<Regex, Error> {
         Regex::compile(DEFAULT_SIZE_LIMIT, re, &mut Budget::new(budget_bytes))
