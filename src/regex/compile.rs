@@ -1,33 +1,60 @@
+use super::Budget;
 use super::Error;
 use super::Inst;
+use std::mem::size_of;
+
+/// Bytes charged per pushed instruction for the jump and split lists the compiler keeps while it
+/// compiles an alternation, a class or a counted repetition (each list grows by doubling and
+/// holds at most one entry per instruction pushed).
+const AUX_BYTES_PER_INST: usize = 2 * size_of::<usize>();
+/// Bytes charged once for the lists and UTF-8 range stacks alive along the HIR's nesting
+/// (regex-syntax nests at most 250 levels): two lists of four entries and a range stack per level.
+const AUX_BYTES_PER_COMPILE: usize = 250 * 3 * 4 * size_of::<usize>() * 2;
 use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange};
 use regex_syntax::hir::{Hir, HirKind};
 use utf8_ranges::{Utf8Sequence, Utf8Sequences};
 
-pub struct Compiler {
+pub struct Compiler<'a> {
     size_limit: usize,
     insts: Vec<Inst>,
+    budget: &'a mut Budget,
+    aux_charged: usize,
 }
 
-impl Compiler {
-    pub fn new(size_limit: usize) -> Compiler {
+impl<'a> Compiler<'a> {
+    pub fn new(size_limit: usize, budget: &'a mut Budget) -> Compiler<'a> {
         Compiler {
             size_limit,
             insts: vec![],
+            budget,
+            aux_charged: 0,
         }
     }
 
+    /// The instructions, charged to the budget at their allocated capacity; the auxiliary lists'
+    /// charge is released once they are freed.
     pub fn compile(mut self, hir: &Hir) -> Result<Vec<Inst>, Error> {
-        self.c(hir)?;
-        self.insts.push(Inst::Match);
+        self.charge_aux(AUX_BYTES_PER_COMPILE)?;
+        let compiled = self.c(hir).and_then(|()| self.push(Inst::Match));
+        self.budget.release(self.aux_charged);
+        if let Err(e) = compiled {
+            self.budget.release(self.insts.capacity() * size_of::<Inst>());
+            return Err(e);
+        }
         Ok(self.insts)
+    }
+
+    fn charge_aux(&mut self, bytes: usize) -> Result<(), Error> {
+        self.budget.charge(bytes)?;
+        self.aux_charged += bytes;
+        Ok(())
     }
 
     fn c(&mut self, hir: &Hir) -> Result<(), Error> {
         match hir.kind() {
             HirKind::Literal(_literal) => {
                 for byte in _literal.0.iter().cloned() {
-                    self.push(Inst::Range(byte, byte));
+                    self.push(Inst::Range(byte, byte))?;
                 }
             }
             HirKind::Class(class) => match class {
@@ -47,10 +74,10 @@ impl Compiler {
                 }
                 let mut jmps_to_end = vec![];
                 for e in &es[0..es.len() - 1] {
-                    let split = self.push_empty_split();
+                    let split = self.push_empty_split()?;
                     let j1 = self.insts.len();
                     self.c(e)?;
-                    jmps_to_end.push(self.push_empty_jump());
+                    jmps_to_end.push(self.push_empty_jump()?);
                     let j2 = self.insts.len();
                     self.set_split(split, j1, j2);
                 }
@@ -72,7 +99,7 @@ impl Compiler {
                     }
                     let (mut splits, mut starts) = (vec![], vec![]);
                     for _ in min..max {
-                        splits.push(self.push_empty_split());
+                        splits.push(self.push_empty_split()?);
                         starts.push(self.insts.len());
                         self.c(&repetition.sub)?;
                     }
@@ -86,10 +113,10 @@ impl Compiler {
                         self.c(&repetition.sub)?;
                     }
                     let j1 = self.insts.len();
-                    let split = self.push_empty_split();
+                    let split = self.push_empty_split()?;
                     let j2 = self.insts.len();
                     self.c(&repetition.sub)?;
-                    let jmp = self.push_empty_jump();
+                    let jmp = self.push_empty_jump()?;
                     let j3 = self.insts.len();
 
                     self.set_jump(jmp, j1);
@@ -107,10 +134,10 @@ impl Compiler {
         }
         let mut jmps = vec![];
         for &r in &class.ranges()[0..class.ranges().len() - 1] {
-            let split = self.push_empty_split();
+            let split = self.push_empty_split()?;
             let j1 = self.insts.len();
             self.compile_class_range(r)?;
-            jmps.push(self.push_empty_jump());
+            jmps.push(self.push_empty_jump()?);
             let j2 = self.insts.len();
             self.set_split(split, j1, j2);
         }
@@ -127,15 +154,15 @@ impl Compiler {
         let mut jmps = vec![];
         let mut utf8_ranges = it.next().expect("non-empty char class");
         while it.peek().is_some() {
-            let split = self.push_empty_split();
+            let split = self.push_empty_split()?;
             let j1 = self.insts.len();
-            self.compile_utf8_ranges(&utf8_ranges);
-            jmps.push(self.push_empty_jump());
+            self.compile_utf8_ranges(&utf8_ranges)?;
+            jmps.push(self.push_empty_jump()?);
             let j2 = self.insts.len();
             self.set_split(split, j1, j2);
             utf8_ranges = it.next().unwrap(); // because peek says so
         }
-        self.compile_utf8_ranges(&utf8_ranges);
+        self.compile_utf8_ranges(&utf8_ranges)?;
         let end = self.insts.len();
         for jmp in jmps {
             self.set_jump(jmp, end);
@@ -143,15 +170,14 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_utf8_ranges(&mut self, utf8_ranges: &Utf8Sequence) {
+    fn compile_utf8_ranges(&mut self, utf8_ranges: &Utf8Sequence) -> Result<(), Error> {
         for r in utf8_ranges {
-            self.push(Inst::Range(r.start, r.end));
+            self.push(Inst::Range(r.start, r.end))?;
         }
+        Ok(())
     }
 
     fn check_size(&self) -> Result<(), Error> {
-        use std::mem::size_of;
-
         if self.insts.len() * size_of::<Inst>() > self.size_limit {
             Err(Error::CompiledTooBig(self.size_limit))
         } else {
@@ -160,18 +186,33 @@ impl Compiler {
     }
 
     /// Appends the given instruction to the program.
-    #[inline]
-    fn push(&mut self, x: Inst) {
-        self.insts.push(x)
+    /// Pushes one instruction, charging a growth of the instruction vector before it happens
+    /// (the old and new blocks are both held while it is reallocated) and the auxiliary lists'
+    /// share of it.
+    fn push(&mut self, x: Inst) -> Result<(), Error> {
+        if self.insts.len() == self.insts.capacity() {
+            let old = self.insts.capacity();
+            let new = (old * 2).max(4);
+            self.budget.charge(new * size_of::<Inst>())?;
+            self.insts.reserve_exact(new - old);
+            let extra = self.insts.capacity() - new;
+            if extra > 0 {
+                self.budget.charge(extra * size_of::<Inst>())?;
+            }
+            self.budget.release(old * size_of::<Inst>());
+        }
+        self.charge_aux(AUX_BYTES_PER_INST)?;
+        self.insts.push(x);
+        Ok(())
     }
 
     /// Appends an *empty* `Split` instruction to the program and returns
     /// the index of that instruction. (The index can then be used to "patch"
     /// the actual locations of the split in later.)
     #[inline]
-    fn push_empty_split(&mut self) -> usize {
-        self.insts.push(Inst::Split(0, 0));
-        self.insts.len() - 1
+    fn push_empty_split(&mut self) -> Result<usize, Error> {
+        self.push(Inst::Split(0, 0))?;
+        Ok(self.insts.len() - 1)
     }
 
     /// Sets the left and right locations of a `Split` instruction at index
@@ -190,9 +231,9 @@ impl Compiler {
     /// Appends an *empty* `Jump` instruction to the program and returns the
     /// index of that instruction.
     #[inline]
-    fn push_empty_jump(&mut self) -> usize {
-        self.insts.push(Inst::Jump(0));
-        self.insts.len() - 1
+    fn push_empty_jump(&mut self) -> Result<usize, Error> {
+        self.push(Inst::Jump(0))?;
+        Ok(self.insts.len() - 1)
     }
 
     /// Sets the location of a `Jump` instruction at index `i` to `pc`.

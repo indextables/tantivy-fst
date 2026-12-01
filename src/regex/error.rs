@@ -4,8 +4,27 @@ use std::fmt;
 use super::regex_syntax;
 
 /// An error that occurred while compiling a regular expression.
+/// The stage of a compile at which its byte budget ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetStage {
+    /// Charging the pattern text or parsing it.
+    Parse,
+    /// Compiling the instructions.
+    Program,
+    /// Building the DFA.
+    Dfa,
+}
+
+/// An error compiling a regular expression.
 #[derive(Debug)]
 pub enum Error {
+    /// The compile needs more bytes than its budget (`Regex::with_budget`).
+    BudgetExceeded {
+        /// The budget, in bytes.
+        budget: usize,
+        /// The stage at which it ran out.
+        stage: BudgetStage,
+    },
     /// A problem with the syntax of a regular expression.
     Syntax(regex_syntax::Error),
     /// Too many instructions resulting from the regular expression.
@@ -51,6 +70,11 @@ impl fmt::Display for Error {
         use self::Error::*;
         match *self {
             Syntax(ref err) => err.fmt(f),
+            BudgetExceeded { budget, stage } => write!(
+                f,
+                "Compiling the regex needs more than its budget of {} bytes ({:?} stage)",
+                budget, stage
+            ),
             CompiledTooBig(size_limit) => write!(
                 f,
                 "Compiled regex exceeds size limit of {} bytes",

@@ -14,7 +14,8 @@ pub use crate::map::{Chain, Map, MapBuilder};
 pub use crate::stream::{IntoStreamer, Streamer};
 
 #[cfg(feature = "regex")]
-mod regex;
+/// Regular-expression automata over the FST, compiled with or without a byte budget.
+pub mod regex;
 
 #[cfg(feature = "regex")]
 pub use self::regex::Regex;
